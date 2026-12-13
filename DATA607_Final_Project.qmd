@@ -1,0 +1,284 @@
+---
+title: "What Factors Are Associated With Higher Daily Bike-Sharing Demand?"
+subtitle: "DATA 607 Final Project Codebase"
+author: "Ummay Rukiya"
+format:
+  html:
+    toc: true
+    embed-resources: true
+execute:
+  echo: true
+---
+
+## Introduction
+
+For my final project, I wanted to see why some days have more bike rentals than others. I used daily rental data from Capital Bikeshare for 2011 and 2012. I compared rentals by season, weather, and type of day. I also checked whether the weather differences were still visible when I compared days within the same season.
+
+These comparisons could help a bike-share operator plan when to have more bikes available. The data show completed rentals, which I use as a measure of demand. They do not show how many people wanted a bike but could not find one.
+
+## Data sources and workflow
+
+I used two types of sources: a CSV file for daily rentals and a JSON web API for an independent holiday calendar. I downloaded both sources, converted dates, checked for duplicates, and joined the records by date. I then compared groups, ranked months, and fitted a regression to see whether the weather pattern held after accounting for other variables.
+
+The analysis uses base R and the `jsonlite` package. Both sources are public and do not require an API key.
+
+## Step 1: Download the daily bike-sharing data
+
+I downloaded the ZIP archive directly from the [UCI Machine Learning Repository](https://archive.ics.uci.edu/dataset/275/bike+sharing+dataset). The archive contains both hourly and daily files. I used only `day.csv` because my question is about daily rentals.
+
+```{r}
+#| label: download-data
+bike_url <- "https://archive.ics.uci.edu/static/public/275/bike+sharing+dataset.zip"
+bike_zip <- tempfile(fileext = ".zip")
+download.file(bike_url, bike_zip, mode = "wb", quiet = TRUE)
+
+bike_raw <- read.csv(unz(bike_zip, "day.csv"))
+dim(bike_raw)
+```
+
+## Step 2: Clean and check the data
+
+I kept one row per day and renamed the columns I used. I separated holidays from non-working days that were not holidays. In the dataset, a working day is neither a weekend nor a holiday.
+
+I used the season labels that match the dates in the daily file: code 1 covers the winter dates at the start of the year, followed by spring, summer, and fall. The season names listed in the archive's README differ from those on the UCI dataset page, so I checked the codes against the dates.
+
+```{r}
+#| label: clean-data
+bike <- data.frame(
+  date = as.Date(bike_raw$dteday),
+  season = factor(bike_raw$season, levels = 1:4,
+                  labels = c("Winter", "Spring", "Summer", "Fall")),
+  weather = factor(bike_raw$weathersit, levels = 1:4,
+                   labels = c("Clear or partly cloudy", "Mist or cloudy",
+                              "Light rain or snow", "Severe weather")),
+  day_type = factor(
+    ifelse(bike_raw$holiday == 1, "Holiday",
+           ifelse(bike_raw$workingday == 1, "Working day",
+                  "Weekend (non-holiday)")),
+    levels = c("Working day", "Weekend (non-holiday)", "Holiday")
+  ),
+  rentals = bike_raw$cnt
+)
+
+bike$year <- format(bike$date, "%Y")
+bike$weather <- droplevels(bike$weather)
+
+stopifnot(!anyNA(bike), anyDuplicated(bike$date) == 0,
+          all(diff(sort(bike$date)) == 1),
+          all(bike$rentals == bike_raw$casual + bike_raw$registered))
+
+data.frame(
+  days = nrow(bike),
+  first_date = min(bike$date),
+  last_date = max(bike$date),
+  missing_values = sum(is.na(bike)),
+  duplicate_dates = anyDuplicated(bike$date)
+)
+```
+
+There were no missing values or duplicate dates in the columns used. I also checked that the total rentals matched the sum of casual and registered rentals. No days in the daily file were coded as severe weather.
+
+### Check the holiday dates against a second source
+
+I requested U.S. holidays for 2011 and 2012 from Nager.Date. I kept dates marked as nationwide and restricted them to the rental period because an observed holiday can fall outside the requested year. I combined holiday names when more than one entry shared a date so that a join would not count any rental day twice.
+
+```{r}
+#| label: holiday-api
+get_holidays <- function(year) {
+  url <- paste0("https://date.nager.at/api/v3/PublicHolidays/", year, "/US")
+  path <- tempfile(fileext = ".json")
+  download.file(url, path, mode = "wb", quiet = TRUE)
+  holidays <- jsonlite::fromJSON(path)
+  holidays[holidays$global, c("date", "name")]
+}
+
+calendar <- rbind(get_holidays(2011), get_holidays(2012))
+calendar$date <- as.Date(calendar$date)
+calendar <- subset(calendar, date >= min(bike$date) & date <= max(bike$date))
+calendar <- aggregate(name ~ date, calendar, function(x) paste(unique(x), collapse = "; "))
+
+bike <- merge(bike, calendar, by = "date", all.x = TRUE)
+stopifnot(nrow(bike) == nrow(bike_raw), anyDuplicated(bike$date) == 0)
+bike$national_holiday <- !is.na(bike$name)
+bike$uci_holiday <- bike$day_type == "Holiday"
+table(UCI = bike$uci_holiday, Nationwide = bike$national_holiday)
+subset(bike, uci_holiday != national_holiday,
+       select = c(date, uci_holiday, national_holiday, rentals))
+```
+
+**Data challenge:** UCI identified 21 holidays, while the nationwide calendar matched 19. The two extra UCI dates were April 15, 2011, and April 16, 2012. A missing holiday name after the join means there was no nationwide match. I kept both flags instead of assuming that one calendar was wrong.
+
+### Check how many days each weather group represents
+
+```{r}
+#| label: weather-coverage
+#| fig-cap: "Number of days in each weather group before comparing rental averages."
+weather_days <- table(bike$weather)
+barplot(weather_days, names.arg = c("Clear / partly cloudy", "Mist / cloudy", "Rain / snow"),
+        col = "slateblue", ylab = "Number of days", cex.names = 0.85)
+```
+
+Only 21 days had light rain or snow, compared with 463 clear or partly cloudy days. A few unusual days can have a much greater influence on the smaller group's average.
+
+## Step 3: Compare rentals by season
+
+I calculated the mean and median daily rentals for each season. I also included the number of days so readers can see how much data each comparison uses.
+
+```{r}
+#| label: season-summary
+summarize_rentals <- function(group) {
+  data.frame(
+    group = levels(group),
+    days = as.integer(table(group)),
+    mean_rentals = round(as.numeric(tapply(bike$rentals, group, mean)), 1),
+    median_rentals = round(as.numeric(tapply(bike$rentals, group, median)), 1)
+  )
+}
+
+season_summary <- summarize_rentals(bike$season)
+season_summary
+```
+
+```{r}
+#| label: season-plot
+#| fig-cap: "Mean daily rentals by season. The bars start at zero."
+barplot(season_summary$mean_rentals, names.arg = season_summary$group,
+        col = "steelblue", ylab = "Mean daily rentals",
+        ylim = c(0, max(season_summary$mean_rentals) * 1.12))
+```
+
+**Result:** Summer had the highest mean daily rentals, and winter had the lowest. The median followed the same pattern for those two seasons.
+
+## Step 4: Compare rentals by weather
+
+```{r}
+#| label: weather-summary
+weather_summary <- summarize_rentals(bike$weather)
+weather_summary
+```
+
+**Result:** Clear or partly cloudy days had the highest mean daily rentals. Days with light rain or snow had the lowest mean, but there were far fewer of those days.
+
+## Step 5: Compare working days, weekends, and holidays
+
+```{r}
+#| label: day-type-summary
+day_type_summary <- summarize_rentals(bike$day_type)
+day_type_summary
+```
+
+**Result:** The mean for working days was close to the mean for non-holiday weekends. Holidays had a lower mean, but there were fewer holidays in the dataset. This is a comparison of observed days, so the holiday difference could also reflect the seasons or weather those holidays fell in.
+
+### Does the holiday definition change the result?
+
+```{r}
+#| label: calendar-comparison
+holiday_check <- data.frame(
+  calendar = c("UCI", "Nationwide API"),
+  days = c(sum(bike$uci_holiday), sum(bike$national_holiday)),
+  average_rentals = round(c(mean(bike$rentals[bike$uci_holiday]),
+                            mean(bike$rentals[bike$national_holiday])), 1)
+)
+holiday_check
+```
+
+The holiday mean changes from 3,735 rentals under the UCI definition to 3,628 using only nationwide dates. Both averages are below the working-day mean of 4,585. I kept UCI's definition in the main analysis because it is the one used to define working days in the rental file.
+
+## Step 6: Compare weather within each season
+
+Weather and season overlap. For example, a clear winter day is different from a clear summer day. I compared the mean for clear or partly cloudy days to the mean for misty or cloudy days within each season. For this comparison, I kept those two groups because the rain or snow group was small.
+
+```{r}
+#| label: compare-weather-within-season
+common_weather <- subset(bike, weather %in% c("Clear or partly cloudy",
+                                             "Mist or cloudy"))
+common_weather$weather <- droplevels(common_weather$weather)
+
+weather_means <- with(common_weather, tapply(rentals, list(season, weather), mean))
+weather_counts <- with(common_weather, table(season, weather))
+
+weather_by_season <- data.frame(
+  season = rownames(weather_means),
+  clear_days = as.integer(weather_counts[, 1]),
+  misty_days = as.integer(weather_counts[, 2]),
+  clear_mean = round(weather_means[, 1], 1),
+  misty_mean = round(weather_means[, 2], 1),
+  clear_minus_misty = round(weather_means[, 1] - weather_means[, 2], 1),
+  row.names = NULL
+)
+weather_by_season
+```
+
+```{r}
+#| label: weather-within-season-plot
+#| fig-cap: "Mean daily rentals in the two most common weather groups, by season."
+barplot(t(weather_means), beside = TRUE, col = c("steelblue", "grey65"),
+        ylab = "Mean daily rentals",
+        ylim = c(0, max(weather_means) * 1.2),
+        legend.text = colnames(weather_means),
+        args.legend = list(x = "topleft", bty = "n"))
+```
+
+**Result:** Clear or partly cloudy days had higher mean rentals than misty or cloudy days in all four seasons. Comparing weather within each season shows that the overall difference does not simply come from combining seasons with different rental levels.
+
+## Step 7: Check whether rental levels changed by year
+
+I checked the year because combining 2011 and 2012 could hide a change in overall usage.
+
+```{r}
+#| label: year-summary
+aggregate(rentals ~ year, data = bike,
+          FUN = function(x) round(mean(x), 1))
+```
+
+**Result:** Mean daily rentals were higher in 2012 than in 2011. That is one reason to treat the earlier comparisons as descriptive: they do not account for every difference between the days being compared.
+
+## Step 8: Rank months by average daily rentals
+
+For the additional technique, I ranked calendar months by average daily rentals. Monthly totals would give longer months an advantage. I combined the two years and used `rank()` with negative values so the highest average receives first place.
+
+```{r}
+#| label: rank-months
+bike$month <- format(bike$date, "%m")
+monthly <- aggregate(rentals ~ month, data = bike, FUN = mean)
+monthly$rank <- rank(-monthly$rentals, ties.method = "min")
+monthly$month <- month.name[as.integer(monthly$month)]
+monthly$rentals <- round(monthly$rentals, 1)
+monthly <- monthly[order(monthly$rank), c("rank", "month", "rentals")]
+print(monthly, row.names = FALSE)
+```
+
+June ranked first with 5,772 daily rentals on average. September was only about six rentals behind, so I would not treat June as a clear winner. January ranked last at 2,176.
+
+## Step 9: Check the weather comparison using regression
+
+Daily rentals increased from about 3,406 in 2011 to 5,600 in 2012. I wanted to see whether weather was still associated with rentals after accounting for year, season, and type of day. I used a linear regression with clear or partly cloudy weather as the reference group. A negative weather coefficient means fewer predicted rentals than on a clear or partly cloudy day with the other variables held constant.
+
+```{r}
+#| label: adjusted-weather
+model <- lm(rentals ~ weather + season + day_type + year, data = bike)
+weather_terms <- grep("^weather", names(coef(model)))
+weather_results <- data.frame(
+  weather = levels(bike$weather)[-1],
+  adjusted_difference = round(unname(coef(model)[weather_terms]), 1)
+)
+weather_results
+```
+
+After accounting for season, year, and day type, the model estimated about 698 fewer rentals on misty or cloudy days and 2,647 fewer on days with light rain or snow, compared with clear or partly cloudy days. The model assumes the same weather difference across seasons, although Step 6 shows the size of the gap varies. I treated the estimates as descriptive because nearby days may be related and factors such as temperature were not included.
+
+## Conclusion
+
+Summer had the highest mean daily rentals, and winter had the lowest. Clear or partly cloudy days had higher average rentals than misty or cloudy days in every season. Working days and non-holiday weekends were much closer to each other in their average rentals, while holidays had a lower average.
+
+The weather comparison also held after accounting for season, day type, and year. Using the nationwide calendar instead of the UCI holiday flag did not change the direction of the holiday comparison.
+
+The findings suggest that season and weather are useful starting points when planning bike availability. The data cover only one bike-sharing system over two years. They show associations, so I cannot conclude that weather or the type of day caused the differences. If I continued the project, I would use more recent data and check whether the patterns hold at individual stations.
+
+## References
+
+- Nager.Date. [Public Holidays API](https://date.nager.at/Api). U.S. nationwide holiday dates for [2011](https://date.nager.at/api/v3/PublicHolidays/2011/US) and [2012](https://date.nager.at/api/v3/PublicHolidays/2012/US).
+
+- Fanaee-T, H. (2013). [Bike Sharing dataset](https://doi.org/10.24432/C5W894). UCI Machine Learning Repository.
+- Fanaee-T, H., & Gama, J. (2014). [Event labeling combining ensemble detectors and background knowledge](https://doi.org/10.1007/s13748-013-0040-3). *Progress in Artificial Intelligence, 2*, 113–127.
+
